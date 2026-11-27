@@ -1,0 +1,18 @@
+project:
+  type: website
+  output-dir: docs
+
+website:
+  title: "Lab 6: Ordinal Logistic Regression"
+
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-depth: 3
+    code-fold: false
+
+execute:
+  echo: true
+  warning: false
+  message: false

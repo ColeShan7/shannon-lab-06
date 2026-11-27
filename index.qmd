@@ -1,0 +1,966 @@
+---
+title: "Lab 6: Ordinal Logistic Regression"
+subtitle: "Does Neuroticism predict being the life of the party?"
+author: "Cole Shannon"
+format:
+  html:
+    toc: true
+    code-fold: false
+    embed-resources: true
+execute:
+  echo: true
+  warning: false
+  message: false
+  fig-width: 9
+  fig-height: 5
+---
+
+# Part 1. Research question and data preparation
+
+## Research question and prediction
+
+Does Neuroticism predict responses to Extraversion item E3, “Am the life of the party”? I expect higher Neuroticism to be associated with lower endorsement because emotional distress and anxiety may make some people less comfortable taking a prominent social role. This is an associational prediction, not a causal hypothesis.
+
+```{r}
+#| label: setup
+#| include: false
+
+library(tidyverse)
+library(readxl)
+library(psych)
+library(ordinal)
+library(ggeffects)
+library(broom)
+library(gt)
+
+num <- function(x, digits = 2) {
+  formatC(x, digits = digits, format = "f")
+}
+
+p_fmt <- function(p) {
+  if (is.na(p)) {
+    "= NA"
+  } else if (p < .001) {
+    "< .001"
+  } else {
+    paste0("= ", sub("^0", "", num(p, 3)))
+  }
+}
+
+direction <- function(x) {
+  if (x < 0) "lower" else if (x > 0) "higher" else "unchanged"
+}
+
+theme_set(
+  theme_minimal(base_size = 12) +
+    theme(
+      panel.grid.minor = element_blank(),
+      plot.title.position = "plot"
+    )
+)
+
+palette6 <- c(
+  "#233E63", "#496D96", "#93B2CE",
+  "#F0C9A3", "#D88C50", "#A95125"
+)
+```
+
+## Load and clean the data
+
+```{r}
+#| label: data-preparation
+
+raw <- read_excel("bfi.xlsx", na = c("", "NA"))
+
+items <- unlist(
+  lapply(c("A", "C", "E", "N", "O"), function(x) paste0(x, 1:5))
+)
+
+raw <- raw |>
+  mutate(across(all_of(items), as.integer))
+
+stopifnot(
+  all(vapply(
+    raw[items],
+    function(x) all(is.na(x) | x %in% 1:6),
+    logical(1)
+  ))
+)
+
+response_labels <- c(
+  "Very inaccurate",
+  "Moderately inaccurate",
+  "Slightly inaccurate",
+  "Slightly accurate",
+  "Moderately accurate",
+  "Very accurate"
+)
+
+keys <- list(
+  Agreeableness = c("-A1", "A2", "A3", "A4", "A5"),
+  Conscientiousness = c("C1", "C2", "C3", "-C4", "-C5"),
+  Extraversion = c("-E1", "-E2", "E3", "E4", "E5"),
+  Neuroticism = c("N1", "N2", "N3", "N4", "N5"),
+  Openness = c("O1", "-O2", "O3", "O4", "-O5")
+)
+
+complete_items <- raw |>
+  drop_na(all_of(items))
+
+scored <- psych::scoreItems(
+  keys,
+  as.data.frame(complete_items[items]),
+  totals = FALSE,
+  min = 1,
+  max = 6
+)
+
+scores <- as.data.frame(scored$scores)
+
+trait_names <- names(keys)
+
+score_matrix <- as.matrix(scores[, trait_names])
+
+tied <- rowSums(
+  score_matrix == apply(score_matrix, 1, max)
+) > 1
+
+data <- complete_items |>
+  select(E3) |>
+  bind_cols(as_tibble(scores)) |>
+  mutate(
+    outcome = factor(
+      E3,
+      levels = 1:6,
+      labels = response_labels,
+      ordered = TRUE
+    ),
+    dominant = factor(
+      trait_names[max.col(score_matrix, ties.method = "first")],
+      levels = trait_names
+    ),
+    neuro = Neuroticism
+  ) |>
+  drop_na(outcome, neuro, dominant) |>
+  mutate(neuro_c = neuro - mean(neuro))
+
+neuro_bar <- mean(data$neuro)
+```
+
+The original dataset contained `r format(nrow(raw), big.mark = ",")` respondents. The analysis includes **`r format(nrow(data), big.mark = ",")`** respondents with complete personality item responses; `r nrow(raw) - nrow(data)` were excluded, representing `r scales::percent(1 - nrow(data) / nrow(raw), accuracy = .1)` of the original sample.
+
+Complete-case scoring avoids imputing missing item responses and ensures that every subscale is the mean of five observed items. However, excluding incomplete responses reduces the available sample and could introduce selection bias if missingness is systematically related to personality traits.
+
+Neuroticism is the mean of N1–N5, none of which is reverse-keyed. The mean before centring was `r num(neuro_bar)`.
+
+E3 is analysed as originally worded. For the dominant-trait variable, ties are resolved using the first trait in the scoring list (`r sum(tied)` tied respondents, representing `r scales::percent(mean(tied), accuracy = .1)` of the analysis sample). This convention may influence the descriptive dominant-trait counts but does not affect the ordinal regression because dominant trait is not included in either regression model.
+
+# Part 2. Examine the outcomes
+
+## 2.1 Ordered outcome
+
+```{r}
+#| label: outcome-frequencies
+
+counts <- data |>
+  count(outcome, .drop = FALSE) |>
+  mutate(p = n / sum(n))
+
+counts |>
+  gt() |>
+  cols_label(
+    outcome = "Response",
+    n = "Frequency",
+    p = "Proportion"
+  ) |>
+  fmt_number(columns = p, decimals = 3)
+```
+
+```{r}
+#| label: fig-outcome-distribution
+#| fig-cap: "Distribution of responses to Extraversion item E3."
+
+ggplot(counts, aes(outcome, n, fill = outcome)) +
+  geom_col(width = .72) +
+  scale_fill_manual(values = palette6, guide = "none") +
+  scale_x_discrete(labels = scales::label_wrap(13)) +
+  labs(
+    title = "Responses to E3: Am the life of the party",
+    x = NULL,
+    y = "Respondents"
+  )
+```
+
+The smallest category contains `r min(counts$n)` respondents (`r as.character(counts$outcome[which.min(counts$n)])`), while the most frequent category is `r as.character(counts$outcome[which.max(counts$n)])`, containing `r max(counts$n)` respondents.
+
+`r if (all(counts$n >= 10)) "No category is empty or very sparse (using fewer than ten responses as a descriptive flag), so all categories are retained." else "At least one category has fewer than ten responses and warrants caution when estimating thresholds."`
+
+The distribution indicates that respondents generally endorse the item, with `r scales::percent(sum(counts$p[4:6]), accuracy = .1)` selecting Slightly accurate or higher.
+
+## 2.2 Predictor and ordered outcome
+
+```{r}
+#| label: fig-jitter
+#| fig-cap: "Relationship between Neuroticism and ordered E3 responses."
+
+set.seed(9041)
+
+ggplot(
+  data,
+  aes(neuro, as.integer(outcome), colour = outcome)
+) +
+  geom_jitter(
+    width = .07,
+    height = .15,
+    alpha = .22,
+    size = 1.2
+  ) +
+  scale_colour_manual(values = palette6, guide = "none") +
+  scale_y_continuous(
+    breaks = 1:6,
+    labels = response_labels
+  ) +
+  labs(
+    title = "Neuroticism and responses to E3",
+    x = "Neuroticism (subscale mean)",
+    y = NULL
+  )
+
+rank_r <- cor(
+  data$neuro,
+  as.integer(data$outcome),
+  method = "spearman"
+)
+```
+
+The jittered plot shows considerable overlap in responses across different Neuroticism scores. The descriptive rank association is `r if(rank_r < 0) "negative" else if(rank_r > 0) "positive" else "zero"` (Spearman correlation = `r num(rank_r)`), suggesting a tendency toward `r direction(rank_r)` responses as Neuroticism increases.
+
+The relatively small magnitude of the correlation indicates that Neuroticism alone is unlikely to strongly distinguish between individual response categories.
+
+The six response options have a natural ordering, but their distances are not necessarily equal. An appropriate model predicts probabilities for the available categories rather than a decimal response such as 3.4, which cannot actually be selected.
+
+## 2.3 Unordered outcome
+
+```{r}
+#| label: fig-dominant-trait
+#| fig-cap: "Frequency distribution of dominant personality traits."
+
+data |>
+  count(dominant, .drop = FALSE) |>
+  ggplot(aes(fct_reorder(dominant, n), n)) +
+  geom_col(fill = "#496D96", width = .7) +
+  coord_flip() +
+  labs(
+    title = "Dominant personality trait",
+    x = NULL,
+    y = "Respondents"
+  )
+```
+
+Dominant trait is nominal because the five personality traits are distinct categories without a natural ranking. Sorting their frequencies does not give the traits an intrinsic order.
+
+Unlike E3, it would not be meaningful to calculate cumulative probabilities across these personality categories because there is no theoretically justified ordering. A multinomial logistic regression model would therefore be appropriate if dominant trait were the outcome of interest.
+
+# Part 3. Cumulative probabilities
+
+```{r}
+#| label: cumulative-probabilities
+
+cum_tab <- counts |>
+  mutate(
+    cumulative = cumsum(n) / sum(n),
+    odds = if_else(
+      cumulative < 1,
+      cumulative / (1 - cumulative),
+      NA_real_
+    ),
+    logodds = if_else(
+      cumulative < 1,
+      qlogis(cumulative),
+      NA_real_
+    )
+  )
+
+cum_tab |>
+  gt() |>
+  cols_label(
+    outcome = "Category j",
+    n = "n",
+    p = "P(Y = j)",
+    cumulative = "P(Y ≤ j)",
+    odds = "Odds of ≤ j",
+    logodds = "Log-odds of ≤ j"
+  ) |>
+  fmt_number(
+    columns = c(p, cumulative, odds, logodds),
+    decimals = 3
+  ) |>
+  sub_missing(
+    columns = c(odds, logodds),
+    missing_text = "Not finite"
+  )
+```
+
+Six categories produce five informative cumulative splits because the probability of responding at or below the final category is always one.
+
+For example, the cumulative probability of responding Slightly inaccurate or lower is `r num(cum_tab$cumulative[3], 3)`. The corresponding cumulative odds are `r num(cum_tab$odds[3], 3)`, and the cumulative log-odds are `r num(cum_tab$logodds[3], 3)`.
+
+The probability above the final category is zero, so the final cumulative odds have a zero denominator and approach positive infinity. The corresponding log-odds are also not finite. Consequently, the final category does not produce an additional estimated threshold.
+
+# Part 4. Cumulative logit models
+
+## 4.1 Model justification
+
+A cumulative logit model respects the response ordering without assuming that adjacent categories are equally spaced. It models the probability of responding at or below each threshold.
+
+The proportional odds model can be written as:
+
+$$
+\log\left(\frac{P(Y \leq j)}{P(Y > j)}\right)
+=
+\theta_j - \beta X
+$$
+
+where:
+
+- $j$ represents one of the five cumulative thresholds.
+- $\theta_j$ is the threshold-specific intercept.
+- $\beta$ is the shared regression coefficient.
+- $X$ is mean-centred Neuroticism.
+
+In the proportional odds model, Neuroticism has a shared effect across all five thresholds, while each threshold has its own intercept.
+
+The negative sign before the regression coefficient follows the parameterization used by `ordinal::clm()`. A positive coefficient indicates a shift toward higher response categories, while a negative coefficient indicates a shift toward lower response categories.
+
+## 4.2 Estimate nested models
+
+```{r}
+#| label: ordinal-models
+
+M0 <- clm(
+  outcome ~ 1,
+  data = data,
+  link = "logit"
+)
+
+M1 <- clm(
+  outcome ~ neuro_c,
+  data = data,
+  link = "logit"
+)
+
+summary(M1)
+```
+
+M0 is the intercept-only model. It estimates five cumulative thresholds without including Neuroticism as a predictor.
+
+M1 includes mean-centred Neuroticism and estimates a common slope across the five cumulative splits.
+
+The models are nested because M0 is the special case of M1 in which the Neuroticism coefficient equals zero.
+
+## 4.3 Interpret thresholds
+
+```{r}
+#| label: threshold-interpretation
+
+th <- M1$alpha
+
+b <- unname(M1$beta["neuro_c"])
+
+threshold_tab <- tibble(
+  Response = response_labels,
+  Threshold = c(unname(th), NA_real_),
+  Cumulative = c(plogis(th), 1),
+  Probability = diff(c(0, plogis(th), 1))
+)
+
+threshold_tab |>
+  gt() |>
+  cols_label(
+    Cumulative = "P(Y ≤ j)",
+    Probability = "P(Y = j)"
+  ) |>
+  fmt_number(
+    columns = c(Threshold, Cumulative, Probability),
+    decimals = 3
+  ) |>
+  sub_missing(
+    columns = Threshold,
+    missing_text = "Not estimated"
+  )
+```
+
+Centring means that a predictor value of zero represents a person with average Neuroticism. The thresholds therefore describe cumulative log-odds at the average predictor score rather than at an impossible raw score of zero.
+
+Subtracting a constant shifts the reference point but does not change the slope.
+
+For example, the third threshold is `r num(th[3], 3)`. At average Neuroticism, this corresponds to a probability of `r scales::percent(plogis(th[3]), accuracy = .1)` of responding Slightly inaccurate or lower.
+
+At average Neuroticism, the most likely response is **`r threshold_tab$Response[which.max(threshold_tab$Probability)]`**, and the probability of endorsement (Slightly accurate or higher) is `r scales::percent(1 - plogis(th[3]), accuracy = .1)`.
+
+## 4.4 Verify the null model
+
+```{r}
+#| label: null-model-verification
+
+tibble(
+  Split = names(M0$alpha),
+  Observed = cum_tab$logodds[1:5],
+  M0_threshold = unname(M0$alpha),
+  Difference = M0_threshold - Observed
+) |>
+  gt() |>
+  fmt_number(
+    columns = c(Observed, M0_threshold, Difference),
+    decimals = 5
+  )
+```
+
+M0 has no predictor, so its thresholds reproduce the observed cumulative log-odds, up to numerical estimation precision.
+
+M1 instead estimates conditional cumulative log-odds at average Neuroticism, which need not equal the marginal observed values.
+
+This comparison demonstrates that the intercept-only cumulative logit model reproduces the observed response distribution, whereas M1 allows that distribution to vary according to Neuroticism.
+
+# Part 5. Model comparison
+
+## 5.1 Likelihood ratio test and AIC
+
+```{r}
+#| label: likelihood-ratio-test
+
+lrt <- anova(M0, M1)
+
+lrt
+
+lr_stat <- lrt$LR.stat[2]
+
+lr_df <- lrt$df[2]
+
+lr_p <- lrt$`Pr(>Chisq)`[2]
+
+fit_tab <- tibble(
+  Model = c("M0: Null", "M1: Neuroticism"),
+  Parameters = c(
+    length(coef(M0)),
+    length(coef(M1))
+  ),
+  LogLik = c(
+    as.numeric(logLik(M0)),
+    as.numeric(logLik(M1))
+  ),
+  AIC = c(AIC(M0), AIC(M1))
+) |>
+  mutate(Delta_AIC = AIC - min(AIC))
+
+fit_tab |>
+  gt() |>
+  fmt_number(
+    columns = c(LogLik, AIC, Delta_AIC),
+    decimals = 2
+  )
+
+d_aic <- AIC(M0) - AIC(M1)
+```
+
+The likelihood ratio test compares the improvement in fit against the additional model complexity, χ²(`r lr_df`) = `r num(lr_stat)`, *p* `r p_fmt(lr_p)`.
+
+`r if(lr_p < .05) "Adding Neuroticism significantly improves fit over M0." else "Adding Neuroticism does not significantly improve fit over M0."`
+
+The AIC difference (M0 minus M1) is `r num(d_aic)`. Based on the smaller AIC, `r if(d_aic > 0) "M1 is preferred" else "M0 is preferred (or tied)"`.
+
+`r if(lr_p < .05 && d_aic > 0) "Both model comparison criteria support including Neuroticism. The improvement in model fit provides evidence that Neuroticism is associated with the distribution of E3 responses, although it does not necessarily imply a large effect." else "The likelihood ratio test and AIC should be considered together when evaluating the contribution of Neuroticism."`
+
+M1 is carried forward to evaluate the predictor and its proportional odds assumption.
+
+## 5.2 Latent-scale interpretation
+
+```{r}
+#| label: latent-scale
+
+middle_width <- mean(diff(th)[2:3])
+
+tibble(
+  Slope = b,
+  Average_middle_spacing = middle_width,
+  Percentage_of_spacing = 100 * abs(b) / middle_width
+) |>
+  gt() |>
+  cols_label(
+    Slope = "Regression coefficient",
+    Average_middle_spacing = "Average middle threshold spacing",
+    Percentage_of_spacing = "Percentage of spacing"
+  ) |>
+  fmt_number(
+    columns = everything(),
+    decimals = 3
+  )
+```
+
+The M1 slope is `r num(b, 3)`. A one-point increase in Neuroticism shifts the latent propensity to endorse E3 by `r num(abs(b), 3)` logit units toward `r direction(b)` responses.
+
+The two middle categories have an average threshold spacing of `r num(middle_width, 3)` logit units.
+
+The shift is therefore approximately `r num(100 * abs(b) / middle_width, 1)`% of that average spacing.
+
+This comparison places the regression coefficient in the context of the estimated threshold distances and suggests that the effect of a one-point increase in Neuroticism is relatively modest. It does not mean that respondents move by a fixed fraction of an observed response category.
+
+# Part 6. Proportional odds assumption
+
+## 6.1 Nominal effects test
+
+The proportional odds assumption states that the regression coefficient is constant across all cumulative thresholds.
+
+The null hypothesis is that a common slope adequately describes the association between Neuroticism and the ordered outcome. The alternative hypothesis is that the effect of Neuroticism differs across thresholds.
+
+```{r}
+#| label: proportional-odds-test
+
+nt <- nominal_test(M1)
+
+nt
+
+nt_lrt <- nt["neuro_c", "LRT"]
+
+nt_df <- nt["neuro_c", "Df"]
+
+nt_p <- nt["neuro_c", "Pr(>Chi)"]
+```
+
+The proportional odds test gives χ²(`r nt_df`) = `r num(nt_lrt)`, *p* `r p_fmt(nt_p)`.
+
+`r if(is.na(nt_p)) "The test is unavailable; model estimation must be checked before interpreting proportional odds." else if(nt_p < .05) "The test is statistically significant, providing evidence that the association between Neuroticism and E3 differs across the cumulative thresholds. A model allowing threshold-specific slopes should therefore be considered." else "The test is not statistically significant. There is insufficient evidence to reject the null hypothesis that Neuroticism has a common slope across the five cumulative thresholds."`
+
+Failing to reject the null hypothesis does not prove that the threshold-specific effects are identical. Rather, it indicates that the observed differences are not sufficiently large relative to sampling variability to justify rejecting the shared-slope assumption.
+
+## 6.2 Threshold-specific model
+
+The nominal-effects model is fit regardless of the test outcome to obtain the five estimates required for the coefficient plot in Part 7.4.
+
+With only one predictor, this model relaxes proportional odds for that predictor at every threshold.
+
+```{r}
+#| label: nominal-effects-model
+
+M_nom <- clm(
+  outcome ~ 1,
+  nominal = ~ neuro_c,
+  data = data,
+  link = "logit"
+)
+
+nom_lrt <- anova(M1, M_nom)
+
+nom_p <- nom_lrt[["Pr(>Chisq)"]][2]
+
+nom_lrt
+
+summary(M_nom)
+```
+
+```{r}
+#| label: threshold-specific-estimates
+
+nom_names <- names(coef(M_nom))[
+  grepl("\\.neuro_c$", names(coef(M_nom)))
+]
+
+stopifnot(length(nom_names) == 5)
+
+nom_est <- unname(
+  coef(M_nom)[nom_names]
+)
+
+nom_se <- sqrt(diag(vcov(M_nom)))[nom_names] |>
+  unname()
+
+threshold_or <- tibble(
+  Threshold = names(th),
+  OR = exp(-nom_est),
+  low = exp(-nom_est - 1.96 * nom_se),
+  high = exp(-nom_est + 1.96 * nom_se)
+)
+
+threshold_or |>
+  gt() |>
+  cols_label(
+    OR = "Odds ratio",
+    low = "95% CI lower",
+    high = "95% CI upper"
+  ) |>
+  fmt_number(
+    columns = c(OR, low, high),
+    decimals = 3
+  )
+```
+
+Nominal coefficients modify the thresholds, so their signs are reversed before exponentiation to express the odds of responding **above** a threshold. This ensures that the threshold-specific odds ratios have the same interpretation as the shared odds ratio from M1.
+
+```{r}
+#| label: proportional-odds-model-comparison
+
+po_fit <- tibble(
+  Model = c(
+    "Proportional odds",
+    "Threshold-specific"
+  ),
+  Parameters = c(
+    attr(logLik(M1), "df"),
+    attr(logLik(M_nom), "df")
+  ),
+  LogLik = c(
+    as.numeric(logLik(M1)),
+    as.numeric(logLik(M_nom))
+  ),
+  AIC = c(
+    AIC(M1),
+    AIC(M_nom)
+  )
+) |>
+  mutate(Delta_AIC = AIC - min(AIC))
+
+po_fit |>
+  gt() |>
+  fmt_number(
+    columns = c(LogLik, AIC, Delta_AIC),
+    decimals = 2
+  )
+```
+
+The nested model comparison gives χ²(`r nom_lrt$df[2]`) = `r num(nom_lrt$LR.stat[2])`, *p* `r p_fmt(nom_p)`.
+
+The proportional odds model has an AIC of `r num(AIC(M1))`, compared with `r num(AIC(M_nom))` for the threshold-specific model.
+
+`r if(is.na(nt_p)) "Model selection remains unresolved." else if(nt_p < .05) "The significant likelihood ratio test supports allowing the effect of Neuroticism to vary across thresholds. The threshold-specific model is therefore preferred for substantive interpretation." else "The likelihood ratio test provides insufficient evidence that the additional threshold-specific parameters improve model fit. The simpler proportional odds model is retained for substantive interpretation."`
+
+`r if(!is.na(nt_p) && nt_p >= .05 && AIC(M1) < AIC(M_nom)) paste0("AIC supports the same conclusion: the proportional odds model has an AIC that is ", num(AIC(M_nom) - AIC(M1)), " points lower despite the slightly higher log-likelihood of the more complex model. The additional four slope parameters are not justified by their improvement in fit.") else "The AIC comparison provides additional information about the trade-off between model fit and complexity."`
+
+The threshold-specific estimates are nevertheless retained for the graphical comparison in Part 7.4.
+
+# Part 7. Interpret the results
+
+## 7.1 Shared odds ratio
+
+```{r}
+#| label: shared-odds-ratio
+
+or_tab <- tidy(
+  M1,
+  conf.int = TRUE,
+  exponentiate = TRUE
+) |>
+  filter(term == "neuro_c")
+
+or_tab |>
+  transmute(
+    Predictor = "Neuroticism",
+    OR = estimate,
+    CI_lower = conf.low,
+    CI_upper = conf.high,
+    p = vapply(
+      p.value,
+      p_fmt,
+      character(1)
+    )
+  ) |>
+  gt() |>
+  cols_label(
+    OR = "Odds ratio",
+    CI_lower = "95% CI lower",
+    CI_upper = "95% CI upper",
+    p = "p-value"
+  ) |>
+  fmt_number(
+    columns = c(OR, CI_lower, CI_upper),
+    decimals = 3
+  )
+
+OR <- or_tab$estimate
+
+or_change <- 100 * (OR - 1)
+```
+
+Under M1, the shared cumulative odds ratio is `r num(OR, 3)`, 95% CI [`r num(or_tab$conf.low, 3)`, `r num(or_tab$conf.high, 3)`], *p* `r p_fmt(or_tab$p.value)`.
+
+Each one-point increase in Neuroticism multiplies the odds of a response above any threshold by `r num(OR, 3)`, corresponding to a `r num(abs(or_change), 1)`% `r if(or_change < 0) "decrease" else if(or_change > 0) "increase" else "change"` in cumulative odds.
+
+`r if(or_tab$conf.high < 1) "The entire confidence interval falls below one, providing evidence of a negative association between Neuroticism and higher response categories." else if(or_tab$conf.low > 1) "The entire confidence interval falls above one, providing evidence of a positive association between Neuroticism and higher response categories." else "The confidence interval includes one, indicating uncertainty about whether there is a nonzero association."`
+
+This is not a percentage change in probability. The odds ratio describes a multiplicative change in odds rather than an additive or multiplicative change in the probability of a particular response.
+
+`r if(!is.na(nt_p) && nt_p < .05) "Because proportional odds is rejected, this shared OR is a constrained-model summary rather than a constant effect supported across every threshold." else "Because the proportional odds test did not identify significant differences across thresholds, the same odds ratio is used to describe all five cumulative splits."`
+
+## 7.2 Translate odds into probabilities
+
+```{r}
+#| label: probability-translation
+
+raw_values <- seq(
+  ceiling(min(data$neuro)),
+  floor(max(data$neuro)),
+  by = 1
+)
+
+prob_tab <- tibble(
+  Neuroticism = raw_values
+) |>
+  mutate(
+    Centered = Neuroticism - neuro_bar,
+    Probability = plogis(b * Centered - th[3]),
+    Odds = Probability / (1 - Probability),
+    Odds_ratio = Odds / lag(Odds),
+    Probability_change = Probability - lag(Probability)
+  )
+
+prob_tab |>
+  select(-Centered) |>
+  gt() |>
+  cols_label(
+    Probability = "P(endorsement)",
+    Odds_ratio = "Odds multiplier",
+    Probability_change = "Change in probability"
+  ) |>
+  fmt_number(
+    columns = c(
+      Probability,
+      Odds,
+      Odds_ratio,
+      Probability_change
+    ),
+    decimals = 3
+  ) |>
+  sub_missing(missing_text = "—")
+```
+
+The table uses M1 and the third threshold, which separates Slightly inaccurate from Slightly accurate. Endorsement is defined as selecting Slightly accurate, Moderately accurate, or Very accurate.
+
+Each one-point step multiplies the odds by `r num(OR, 3)`. Probability differences vary because the logistic transformation is nonlinear.
+
+For example, increasing Neuroticism from `r first(raw_values)` to `r raw_values[2]` changes the predicted probability of endorsement from `r scales::percent(prob_tab$Probability[1], accuracy = .1)` to `r scales::percent(prob_tab$Probability[2], accuracy = .1)`, a change of `r num(100 * prob_tab$Probability_change[2], 2)` percentage points.
+
+In contrast, increasing Neuroticism from `r raw_values[length(raw_values) - 1]` to `r last(raw_values)` changes the predicted probability by `r num(100 * tail(prob_tab$Probability_change, 1), 2)` percentage points.
+
+The changes in probability are larger when the predicted probability is closer to 0.5, where the logistic curve is steepest, and smaller near the extremes of zero and one.
+
+Across the range from `r first(raw_values)` to `r last(raw_values)`, the predicted probability changes from `r scales::percent(first(prob_tab$Probability), accuracy = .1)` to `r scales::percent(last(prob_tab$Probability), accuracy = .1)`, a total change of `r num(100 * (last(prob_tab$Probability) - first(prob_tab$Probability)), 1)` percentage points.
+
+This demonstrates that a constant odds ratio does not imply a constant change in probability.
+
+## 7.3 Predicted response probabilities
+
+```{r}
+#| label: fig-category-probabilities
+#| fig-cap: "Predicted probabilities for the six E3 categories under the proportional odds model."
+
+pred <- ggpredict(
+  M1,
+  terms = "neuro_c [all]"
+)
+
+pred_df <- as.data.frame(pred) |>
+  mutate(
+    Response = factor(
+      response.level,
+      levels = unique(response.level),
+      labels = response_labels,
+      ordered = TRUE
+    ),
+    Neuroticism = x + neuro_bar
+  )
+
+ggplot(
+  pred_df,
+  aes(Neuroticism, predicted, fill = Response)
+) +
+  geom_area(
+    position = position_stack(reverse = TRUE)
+  ) +
+  scale_fill_manual(values = palette6) +
+  scale_y_continuous(
+    labels = scales::percent,
+    limits = c(0, 1.000001),
+    breaks = seq(0, 1, .25)
+  ) +
+  labs(
+    title = "Predicted responses across Neuroticism",
+    x = "Neuroticism (original scale)",
+    y = "Predicted probability",
+    fill = NULL
+  ) +
+  guides(
+    fill = guide_legend(nrow = 2, byrow = TRUE)
+  ) +
+  theme(legend.position = "bottom")
+```
+
+```{r}
+#| label: category-probability-summary
+
+endpoint_po <- predict(
+  M1,
+  newdata = data.frame(
+    neuro_c = c(
+      first(raw_values),
+      last(raw_values)
+    ) - neuro_bar
+  ),
+  type = "prob"
+)$fit
+
+endpoint_po <- as.matrix(endpoint_po)
+
+category_change <- tibble(
+  Response = response_labels,
+  Low_neuro = as.numeric(endpoint_po[1, ]),
+  High_neuro = as.numeric(endpoint_po[2, ])
+) |>
+  mutate(
+    Difference = High_neuro - Low_neuro
+  )
+
+category_change |>
+  gt() |>
+  cols_label(
+    Low_neuro = paste0(
+      "Neuroticism = ", first(raw_values)
+    ),
+    High_neuro = paste0(
+      "Neuroticism = ", last(raw_values)
+    ),
+    Difference = "Probability difference"
+  ) |>
+  fmt_percent(
+    columns = c(Low_neuro, High_neuro),
+    decimals = 1
+  ) |>
+  fmt_number(
+    columns = Difference,
+    decimals = 3
+  )
+```
+
+The stacked area plot illustrates how the predicted probabilities of all six E3 response categories change across the Neuroticism scale. At each predictor value, the six probabilities sum to one.
+
+Under M1, increasing Neuroticism shifts the overall distribution toward `r direction(b)` response categories.
+
+The predicted probability of responding Very accurate changes from `r scales::percent(category_change$Low_neuro[6], accuracy = .1)` at a Neuroticism score of `r first(raw_values)` to `r scales::percent(category_change$High_neuro[6], accuracy = .1)` at a score of `r last(raw_values)`.
+
+Conversely, the probability of responding Very inaccurate changes from `r scales::percent(category_change$Low_neuro[1], accuracy = .1)` to `r scales::percent(category_change$High_neuro[1], accuracy = .1)` across the same range.
+
+The most probable response at the lower Neuroticism score is `r category_change$Response[which.max(category_change$Low_neuro)]`, while the most probable response at the higher score is `r category_change$Response[which.max(category_change$High_neuro)]`.
+
+Although the cumulative odds ratio is constant, individual category probabilities do not necessarily change by the same amount or in the same direction. Each intermediate category is bounded by two cumulative thresholds, meaning that its probability depends on the difference between two cumulative probabilities.
+
+The overall redistribution of probability is consistent with the estimated regression coefficient and illustrates the practical meaning of the association between Neuroticism and endorsement of E3.
+
+## 7.4 Cumulative odds ratio plot
+
+```{r}
+#| label: fig-odds-ratios
+#| fig-cap: "Shared and threshold-specific cumulative odds ratios with 95% confidence intervals."
+
+plot_or <- bind_rows(
+  tibble(
+    Threshold = "Shared (proportional odds)",
+    OR = OR,
+    low = or_tab$conf.low,
+    high = or_tab$conf.high,
+    Type = "Shared"
+  ),
+  threshold_or |>
+    mutate(Type = "Threshold-specific")
+) |>
+  mutate(
+    Threshold = fct_rev(fct_inorder(Threshold))
+  )
+
+ggplot(
+  plot_or,
+  aes(OR, Threshold, colour = Type)
+) +
+  geom_vline(
+    xintercept = 1,
+    linetype = "dashed",
+    colour = "grey50"
+  ) +
+  geom_errorbar(
+    aes(xmin = low, xmax = high),
+    orientation = "y",
+    width = .18
+  ) +
+  geom_point(size = 2.7) +
+  scale_x_log10() +
+  scale_colour_manual(
+    values = c(
+      "Shared" = "#233E63",
+      "Threshold-specific" = "#A95125"
+    )
+  ) +
+  labs(
+    title = "Cumulative odds ratios per point of Neuroticism",
+    x = "Odds ratio (log scale)",
+    y = NULL,
+    colour = NULL
+  ) +
+  theme(legend.position = "bottom")
+```
+
+The dashed line represents no association. Odds ratios below one indicate lower odds of responding above the corresponding threshold, while odds ratios above one indicate higher odds.
+
+Of the five threshold-specific confidence intervals, `r sum(threshold_or$high < 1)` are entirely below one, `r sum(threshold_or$low > 1)` are entirely above one, and `r sum(threshold_or$low <= 1 & threshold_or$high >= 1)` include one.
+
+The threshold-specific point estimates range from `r num(min(threshold_or$OR), 3)` to `r num(max(threshold_or$OR), 3)`, compared with a shared estimate of `r num(OR, 3)`.
+
+The fifth threshold separates Very accurate responses from all lower response categories. Its odds ratio is `r num(threshold_or$OR[5], 3)`, with a 95% confidence interval of [`r num(threshold_or$low[5], 3)`, `r num(threshold_or$high[5], 3)`].
+
+`r if(threshold_or$low[5] <= 1 && threshold_or$high[5] >= 1) "Because this interval includes one, the threshold-specific estimate does not provide sufficient evidence of a nonzero association at this particular split. However, the lack of statistical significance at one threshold does not establish that its coefficient differs significantly from the other coefficients." else "The confidence interval for this threshold excludes one, providing evidence of a nonzero association at this particular split."`
+
+The threshold-specific estimates are reasonably similar in magnitude to the shared odds ratio, and their confidence intervals illustrate the uncertainty associated with estimating separate slopes.
+
+The formal likelihood ratio test is more appropriate than comparing the individual significance tests or confidence intervals when determining whether the slopes differ across thresholds.
+
+`r if(!is.na(nt_p) && nt_p >= .05) "Because the proportional odds test was not significant, the observed variation does not justify rejecting the common-slope model. The shared odds ratio is therefore retained as the more parsimonious summary of the association." else "The proportional odds test should guide whether the shared odds ratio or the threshold-specific estimates provide the more appropriate substantive interpretation."`
+
+```{r}
+#| label: preferred-model-predictions
+#| echo: false
+
+preferred_nominal <- !is.na(nt_p) && nt_p < .05
+
+endpoints <- c(
+  first(raw_values),
+  last(raw_values)
+)
+
+if (preferred_nominal) {
+
+  endpoint_prob <- predict(
+    M_nom,
+    newdata = data.frame(
+      neuro_c = endpoints - neuro_bar
+    ),
+    type = "prob"
+  )$fit
+
+  endorsement <- rowSums(
+    as.matrix(endpoint_prob)[, 4:6, drop = FALSE]
+  )
+
+} else {
+
+  endorsement <- plogis(
+    b * (endpoints - neuro_bar) - th[3]
+  )
+
+}
+
+endorsement_difference <- 100 * (
+  endorsement[2] - endorsement[1]
+)
+```
+
+# Part 8. Results
+
+A cumulative logit model examined whether mean-centred Neuroticism was associated with responses to the Extraversion item “Am the life of the party” (*N* = `r format(nrow(data), big.mark = ",")`). The smallest response category contained `r min(counts$n)` observations; `r if(all(counts$n >= 10)) "no categories were sparse or collapsed" else "sparse categories warrant caution, but no categories were collapsed"`. Adding Neuroticism `r if(lr_p < .05) "significantly improved" else "did not significantly improve"` model fit relative to the intercept-only model, χ²(`r lr_df`) = `r num(lr_stat)`, *p* `r p_fmt(lr_p)`. The AIC was `r num(AIC(M0))` for the intercept-only model and `r num(AIC(M1))` for the predictor model (ΔAIC = `r num(d_aic)`, calculated as M0 minus M1). Neuroticism had an estimated regression coefficient of *b* = `r num(b, 3)`, with a shared cumulative odds ratio of `r num(OR, 3)`, 95% CI [`r num(or_tab$conf.low, 3)`, `r num(or_tab$conf.high, 3)`], *p* `r p_fmt(or_tab$p.value)`. Under the proportional odds model, each one-point increase in Neuroticism was associated with a `r num(abs(or_change), 1)`% `r if(or_change < 0) "decrease" else if(or_change > 0) "increase" else "change"` in the odds of responding above any given threshold.
+
+The nominal effects test yielded χ²(`r nt_df`) = `r num(nt_lrt)`, *p* `r p_fmt(nt_p)`. `r if(is.na(nt_p)) "The proportional odds assumption could not be evaluated." else if(preferred_nominal) "There was evidence against proportional odds, indicating that threshold-specific effects should be considered." else "There was insufficient evidence to reject proportional odds, supporting retention of the simpler common-slope model."` The proportional odds model had an AIC of `r num(AIC(M1))`, compared with `r num(AIC(M_nom))` for the threshold-specific model. Under the `r if(preferred_nominal) "threshold-specific" else "proportional odds"` predictor model, the estimated probability of endorsement (Slightly accurate or higher) was `r scales::percent(endorsement[1], accuracy = .1)` at a Neuroticism score of `r endpoints[1]` and `r scales::percent(endorsement[2], accuracy = .1)` at a score of `r endpoints[2]`, representing a difference of `r num(abs(endorsement_difference), 1)` percentage points. The predicted response distribution and threshold-specific comparisons are illustrated in @fig-category-probabilities and @fig-odds-ratios, respectively. These findings describe an association and do not establish that Neuroticism causes differences in Extraversion item responses. `r if(lr_p < .05 && b < 0 && endorsement[2] < endorsement[1]) "The findings support the predicted negative association between Neuroticism and endorsement of E3, although the estimated effect is relatively modest." else "The predicted negative association was not clearly supported."`
